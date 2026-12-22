@@ -1,0 +1,154 @@
+# Reusable CI for Kotlin Multiplatform / Android repos.
+# Lives in burntspaghetti/shared-workflows; callers pin it by commit SHA.
+#
+# Always runs: gitleaks (full history), Semgrep, OSV-Scanner.
+# Runs only once a Gradle project exists (gradlew at the repo root):
+#   Gradle wrapper validation, and `./gradlew check` (Android Lint, unit tests,
+#   and ktlint/detekt once their plugins are added). No workflow change needed.
+#
+# Security: read-only token, no secrets, no pull_request_target, no SARIF
+# uploads (code scanning needs a paid plan on private repos). Every action is
+# pinned to a commit SHA and every downloaded tool to a SHA-256 checksum or
+# image digest, all looked up on 2026-12-22.
+
+name: android-ci
+
+on:
+  workflow_call:
+    inputs:
+      java-version:
+        description: JDK version for Gradle
+        type: string
+        default: "17"
+      gradle-tasks:
+        description: Gradle tasks to run (check covers lint, unit tests, ktlint, detekt)
+        type: string
+        default: "check"
+      semgrep-configs:
+        description: Space-separated Semgrep registry rulesets
+        type: string
+        default: "p/kotlin p/java p/github-actions"
+
+permissions:
+  contents: read
+
+env:
+  GITLEAKS_VERSION: "8.30.1"
+  GITLEAKS_SHA256: "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb" # gitleaks_8.30.1_linux_x64.tar.gz
+  OSV_SCANNER_VERSION: "2.8.1"
+  OSV_SCANNER_SHA256: "57f5f728d1d2e5fe74c38e9e900d3ce707316b206360cfc3a798eb997d183b1f" # osv-scanner_linux_amd64
+  SEMGREP_IMAGE: "semgrep/semgrep:1.190.0@sha256:7addb2e70ff1a67e571b3b5ace219c6148b3cb0ba533008a6e1cf5d6ef164402"
+
+jobs:
+  detect:
+    name: Detect project type
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      has-gradle: ${{ steps.detect.outputs.has-gradle }}
+      has-wrapper: ${{ steps.detect.outputs.has-wrapper }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: detect
+        run: |
+          if [ -f gradlew ]; then echo "has-gradle=true" >> "$GITHUB_OUTPUT"; else echo "has-gradle=false" >> "$GITHUB_OUTPUT"; fi
+          if [ -f gradle/wrapper/gradle-wrapper.jar ]; then echo "has-wrapper=true" >> "$GITHUB_OUTPUT"; else echo "has-wrapper=false" >> "$GITHUB_OUTPUT"; fi
+
+  gitleaks:
+    name: Secrets (gitleaks)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # scan the whole history, not just the last commit
+          persist-credentials: false
+      - name: Install gitleaks (checksum-verified)
+        run: |
+          curl -fsSL -o /tmp/gitleaks.tgz "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          echo "${GITLEAKS_SHA256}  /tmp/gitleaks.tgz" | sha256sum -c -
+          tar -xzf /tmp/gitleaks.tgz -C /tmp gitleaks
+      - name: Scan history
+        # Uses .gitleaks.toml from the repo root if present (default rules + custom ones).
+        run: /tmp/gitleaks git --redact --verbose --no-banner .
+
+  semgrep:
+    name: Static analysis (Semgrep)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Run Semgrep
+        env:
+          CONFIGS: ${{ inputs.semgrep-configs }}
+        run: |
+          args=""
+          for c in $CONFIGS; do args="$args --config $c"; done
+          # Repo-specific rules (card 15) are picked up automatically once .semgrep/ exists.
+          if [ -d .semgrep ]; then args="$args --config .semgrep/"; fi
+          # shellcheck disable=SC2086
+          docker run --rm --network=bridge -v "$PWD:/src:ro" -w /src "$SEMGREP_IMAGE" \
+            semgrep scan $args --metrics=off --error --disable-version-check
+
+  osv-scanner:
+    name: Vulnerable dependencies (OSV-Scanner)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install OSV-Scanner (checksum-verified)
+        run: |
+          curl -fsSL -o /tmp/osv-scanner "https://github.com/google/osv-scanner/releases/download/v${OSV_SCANNER_VERSION}/osv-scanner_linux_amd64"
+          echo "${OSV_SCANNER_SHA256}  /tmp/osv-scanner" | sha256sum -c -
+          chmod +x /tmp/osv-scanner
+      - name: Scan
+        run: |
+          set +e
+          /tmp/osv-scanner scan source -r .
+          rc=$?
+          set -e
+          # 128 = no lockfiles or manifests yet (no Gradle project): nothing to scan.
+          if [ "$rc" -eq 128 ]; then echo "::notice::OSV-Scanner found no package sources; skipping."; exit 0; fi
+          exit "$rc"
+
+  wrapper-validation:
+    name: Gradle wrapper validation
+    needs: detect
+    if: needs.detect.outputs.has-wrapper == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: gradle/actions/wrapper-validation@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
+
+  gradle-check:
+    name: Lint, tests, ktlint, detekt (gradlew check)
+    needs: [detect, wrapper-validation]
+    # Runs only with a Gradle project, and only after the wrapper JAR is validated.
+    if: needs.detect.outputs.has-gradle == 'true' && needs.wrapper-validation.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: ${{ inputs.java-version }}
+      - uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
+        with:
+          cache-provider: basic # open-source GitHub Actions cache, not the commercial default
+      - name: Run Gradle
+        env:
+          TASKS: ${{ inputs.gradle-tasks }}
+        # shellcheck disable=SC2086
+        run: ./gradlew $TASKS --no-daemon --stacktrace
