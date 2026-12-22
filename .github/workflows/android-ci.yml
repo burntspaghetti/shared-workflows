@@ -8,8 +8,12 @@
 #
 # Security: read-only token, no secrets, no pull_request_target, no SARIF
 # uploads (code scanning needs a paid plan on private repos). Every action is
-# pinned to a commit SHA and every downloaded tool to a SHA-256 checksum or
-# image digest, all looked up on 2026-12-22.
+# pinned to a commit SHA, and every scanner image to a tag plus sha256 digest in
+# tools/Dockerfile. Dependabot opens update PRs for both (.github/dependabot.yml),
+# with a 5-day cooldown. Nothing here needs a manual version bump.
+#
+# The scanner jobs read tools/Dockerfile from this repo at the exact commit the
+# caller pinned (job.workflow_repository / job.workflow_sha), not from main.
 
 name: android-ci
 
@@ -31,13 +35,6 @@ on:
 
 permissions:
   contents: read
-
-env:
-  GITLEAKS_VERSION: "8.30.1"
-  GITLEAKS_SHA256: "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb" # gitleaks_8.30.1_linux_x64.tar.gz
-  OSV_SCANNER_VERSION: "2.8.1"
-  OSV_SCANNER_SHA256: "57f5f728d1d2e5fe74c38e9e900d3ce707316b206360cfc3a798eb997d183b1f" # osv-scanner_linux_amd64
-  SEMGREP_IMAGE: "semgrep/semgrep:1.190.0@sha256:7addb2e70ff1a67e571b3b5ace219c6148b3cb0ba533008a6e1cf5d6ef164402"
 
 jobs:
   detect:
@@ -65,14 +62,38 @@ jobs:
         with:
           fetch-depth: 0 # scan the whole history, not just the last commit
           persist-credentials: false
-      - name: Install gitleaks (checksum-verified)
+      - name: Confirm this workflow's own identity
+        # If these were empty, checkout would fall back to the caller's repo,
+        # where the agent could plant its own tools/Dockerfile. Fail instead.
+        env:
+          WF_REPO: ${{ job.workflow_repository }}
+          WF_SHA: ${{ job.workflow_sha }}
         run: |
-          curl -fsSL -o /tmp/gitleaks.tgz "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
-          echo "${GITLEAKS_SHA256}  /tmp/gitleaks.tgz" | sha256sum -c -
-          tar -xzf /tmp/gitleaks.tgz -C /tmp gitleaks
+          if [ "$WF_REPO" != "burntspaghetti/shared-workflows" ] || ! printf '%s' "$WF_SHA" | grep -Eq '^[0-9a-f]{40}$'; then
+            echo "::error::Unexpected workflow identity: repo='$WF_REPO' sha='$WF_SHA'"; exit 1
+          fi
+      - name: Check out scanner pins (this workflow's own commit)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .shared-workflows
+          sparse-checkout: tools
+          persist-credentials: false
+      - name: Resolve image
+        id: image
+        env:
+          STAGE: gitleaks
+        run: |
+          ref=$(awk -v s="$STAGE" 'toupper($1)=="FROM" && tolower($3)=="as" && $4==s {print $2}' .shared-workflows/tools/Dockerfile)
+          case "$ref" in *@sha256:*) ;; *) echo "::error::No digest-pinned image for $STAGE in tools/Dockerfile"; exit 1;; esac
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+          rm -rf .shared-workflows
       - name: Scan history
         # Uses .gitleaks.toml from the repo root if present (default rules + custom ones).
-        run: /tmp/gitleaks git --redact --verbose --no-banner .
+        env:
+          IMAGE: ${{ steps.image.outputs.ref }}
+        run: docker run --rm --network none -v "$PWD:/repo:ro" "$IMAGE" git --redact --verbose --no-banner /repo
 
   semgrep:
     name: Static analysis (Semgrep)
@@ -82,8 +103,36 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Confirm this workflow's own identity
+        # If these were empty, checkout would fall back to the caller's repo,
+        # where the agent could plant its own tools/Dockerfile. Fail instead.
+        env:
+          WF_REPO: ${{ job.workflow_repository }}
+          WF_SHA: ${{ job.workflow_sha }}
+        run: |
+          if [ "$WF_REPO" != "burntspaghetti/shared-workflows" ] || ! printf '%s' "$WF_SHA" | grep -Eq '^[0-9a-f]{40}$'; then
+            echo "::error::Unexpected workflow identity: repo='$WF_REPO' sha='$WF_SHA'"; exit 1
+          fi
+      - name: Check out scanner pins (this workflow's own commit)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .shared-workflows
+          sparse-checkout: tools
+          persist-credentials: false
+      - name: Resolve image
+        id: image
+        env:
+          STAGE: semgrep
+        run: |
+          ref=$(awk -v s="$STAGE" 'toupper($1)=="FROM" && tolower($3)=="as" && $4==s {print $2}' .shared-workflows/tools/Dockerfile)
+          case "$ref" in *@sha256:*) ;; *) echo "::error::No digest-pinned image for $STAGE in tools/Dockerfile"; exit 1;; esac
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+          rm -rf .shared-workflows
       - name: Run Semgrep
         env:
+          IMAGE: ${{ steps.image.outputs.ref }}
           CONFIGS: ${{ inputs.semgrep-configs }}
         run: |
           args=""
@@ -91,7 +140,7 @@ jobs:
           # Repo-specific rules (card 15) are picked up automatically once .semgrep/ exists.
           if [ -d .semgrep ]; then args="$args --config .semgrep/"; fi
           # shellcheck disable=SC2086
-          docker run --rm --network=bridge -v "$PWD:/src:ro" -w /src "$SEMGREP_IMAGE" \
+          docker run --rm -v "$PWD:/src:ro" -w /src "$IMAGE" \
             semgrep scan $args --metrics=off --error --disable-version-check
 
   osv-scanner:
@@ -102,15 +151,39 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Install OSV-Scanner (checksum-verified)
+      - name: Confirm this workflow's own identity
+        # If these were empty, checkout would fall back to the caller's repo,
+        # where the agent could plant its own tools/Dockerfile. Fail instead.
+        env:
+          WF_REPO: ${{ job.workflow_repository }}
+          WF_SHA: ${{ job.workflow_sha }}
         run: |
-          curl -fsSL -o /tmp/osv-scanner "https://github.com/google/osv-scanner/releases/download/v${OSV_SCANNER_VERSION}/osv-scanner_linux_amd64"
-          echo "${OSV_SCANNER_SHA256}  /tmp/osv-scanner" | sha256sum -c -
-          chmod +x /tmp/osv-scanner
+          if [ "$WF_REPO" != "burntspaghetti/shared-workflows" ] || ! printf '%s' "$WF_SHA" | grep -Eq '^[0-9a-f]{40}$'; then
+            echo "::error::Unexpected workflow identity: repo='$WF_REPO' sha='$WF_SHA'"; exit 1
+          fi
+      - name: Check out scanner pins (this workflow's own commit)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .shared-workflows
+          sparse-checkout: tools
+          persist-credentials: false
+      - name: Resolve image
+        id: image
+        env:
+          STAGE: osv-scanner
+        run: |
+          ref=$(awk -v s="$STAGE" 'toupper($1)=="FROM" && tolower($3)=="as" && $4==s {print $2}' .shared-workflows/tools/Dockerfile)
+          case "$ref" in *@sha256:*) ;; *) echo "::error::No digest-pinned image for $STAGE in tools/Dockerfile"; exit 1;; esac
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+          rm -rf .shared-workflows
       - name: Scan
+        env:
+          IMAGE: ${{ steps.image.outputs.ref }}
         run: |
           set +e
-          /tmp/osv-scanner scan source -r .
+          docker run --rm -v "$PWD:/src:ro" "$IMAGE" scan source -r /src
           rc=$?
           set -e
           # 128 = no lockfiles or manifests yet (no Gradle project): nothing to scan.

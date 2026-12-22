@@ -1,9 +1,24 @@
+# Dependabot for burntspaghetti/shared-workflows.
+# - github-actions: the actions pinned by SHA in .github/workflows/
+# - docker: the scanner images pinned by tag and digest in tools/Dockerfile
+# Every update waits 5 days after release (cooldown), so a hijacked release
+# has time to be noticed and pulled before it reaches CI.
 version: 2
 updates:
-  - package-ecosystem: "github-actions"
-    directory: "/"
+  - package-ecosystem: github-actions
+    directory: /
     schedule:
-      interval: "weekly"
-    # Wait 5 days before proposing a new release, in case it turns out to be malicious.
+      interval: weekly
     cooldown:
       default-days: 5
+    commit-message:
+      prefix: "ci"
+
+  - package-ecosystem: docker
+    directory: /tools
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 5
+    commit-message:
+      prefix: "ci"
