@@ -8,6 +8,13 @@ Covers:
   - Scanner images in tools/Dockerfile, mapped by stage name to the package they
     ship (Go module or PyPI package) at the image's tag version.
 
+How matching works: for Go and PyPI, OSV's API matches the version itself. For
+"GitHub Actions" it can't: OSV has no version ordering for that ecosystem and its
+records carry only ECOSYSTEM ranges, no enumerated versions, so a version query
+returns nothing (seen on the first live run, Dec 22). So for actions this script
+fetches every advisory for the package and compares the ranges itself. Any range
+it can't read with certainty fails the run instead of counting as clean.
+
 Also queries one known-vulnerable canary per ecosystem. If a canary comes back
 clean, the check itself is broken and the run fails, so silence always means
 "checked and clean", never "didn't work".
@@ -104,15 +111,97 @@ def collect(root):
     return pins, problems
 
 
-def query(osv_url, items):
-    body = {"queries": [{"package": {"ecosystem": e, "name": p}, "version": v} for e, p, v, *_ in items]}
-    req = urllib.request.Request(f"{osv_url}/v1/querybatch", data=json.dumps(body).encode(),
+def post(osv_url, path, body):
+    req = urllib.request.Request(f"{osv_url}{path}", data=json.dumps(body).encode(),
                                  headers={"Content-Type": "application/json"})
     with urllib.request.urlopen(req, timeout=60) as r:
-        results = json.load(r)["results"]
+        return json.load(r)
+
+
+class Unreadable(Exception):
+    pass
+
+
+def vkey(version):
+    """Numeric dotted version -> tuple padded to 3 parts. Anything else is unreadable."""
+    v = norm(version)
+    if not re.fullmatch(r"\d+(\.\d+)*", v):
+        raise Unreadable(f"version '{version}'")
+    parts = [int(x) for x in v.split(".")]
+    return tuple(parts + [0] * (3 - len(parts))) if len(parts) < 3 else tuple(parts)
+
+
+def affected(aff, version):
+    """True if `version` is affected per one OSV `affected` entry (ECOSYSTEM/SEMVER ranges)."""
+    if version in aff.get("versions", []) or ("v" + version) in aff.get("versions", []):
+        return True
+    ranges = aff.get("ranges") or []
+    if not ranges and not aff.get("versions"):
+        raise Unreadable("affected entry has no ranges or versions")
+    v = vkey(version)
+    for rng in ranges:
+        if rng.get("type") not in ("ECOSYSTEM", "SEMVER"):
+            raise Unreadable(f"range type {rng.get('type')}")
+        intro = None
+        for ev in rng.get("events", []):
+            (k, val), = ev.items()
+            if k == "introduced":
+                intro = (0, 0, 0) if val == "0" else vkey(val)
+            elif k in ("fixed", "last_affected"):
+                if intro is None:
+                    raise Unreadable(f"'{k}' without 'introduced'")
+                end = vkey(val)
+                if intro <= v and (v < end if k == "fixed" else v <= end):
+                    return True
+                intro = None
+            else:
+                raise Unreadable(f"range event '{k}'")
+        if intro is not None and intro <= v:
+            return True
+    return False
+
+
+def query_versioned(osv_url, items):
+    results = post(osv_url, "/v1/querybatch",
+                   {"queries": [{"package": {"ecosystem": e, "name": p}, "version": v} for e, p, v, *_ in items]})["results"]
     if len(results) != len(items):
         raise RuntimeError("OSV returned a different number of results than queries")
-    return [[v["id"] for v in (res.get("vulns") or [])] for res in results]
+    return [[x["id"] for x in (r.get("vulns") or [])] for r in results]
+
+
+def query_by_ranges(osv_url, eco, pkg, version):
+    """All advisories for the package, matched here. Raises Unreadable on doubt."""
+    hits, token = [], None
+    while True:
+        body = {"package": {"ecosystem": eco, "name": pkg}}
+        if token:
+            body["page_token"] = token
+        res = post(osv_url, "/v1/query", body)
+        for vuln in res.get("vulns") or []:
+            for aff in vuln.get("affected", []):
+                p = aff.get("package", {})
+                if p.get("ecosystem") == eco and p.get("name", "").lower() == pkg.lower():
+                    try:
+                        if affected(aff, version):
+                            hits.append(vuln["id"])
+                            break
+                    except Unreadable as exc:
+                        raise Unreadable(f"{vuln['id']}: {exc}") from None
+        token = res.get("next_page_token")
+        if not token:
+            return hits
+
+
+def query(osv_url, items):
+    out = [None] * len(items)
+    versioned = [i for i, it in enumerate(items) if it[0] != "GitHub Actions"]
+    if versioned:
+        for i, ids in zip(versioned, query_versioned(osv_url, [items[i] for i in versioned])):
+            out[i] = ids
+    for i, (e, p, v, *_rest) in enumerate(items):
+        if e == "GitHub Actions":
+            out[i] = query_by_ranges(osv_url, e, p, v)
+    return out
 
 
 def main():
@@ -130,6 +219,9 @@ def main():
     canary_items = [(e, p, v, "canary") for e, p, v in CANARIES]
     try:
         hits = query(args.osv_url, canary_items + pins)
+    except Unreadable as exc:
+        print(f"::error::Can't interpret an advisory range, so the result isn't trustworthy: {exc}")
+        return 1
     except Exception as exc:  # network or API change: fail loudly
         print(f"::error::OSV query failed: {exc}")
         return 1
