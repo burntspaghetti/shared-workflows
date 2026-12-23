@@ -1,0 +1,15 @@
+# Runs the reusable CI against this repo on every pull request, so a Dependabot
+# bump (new action SHA or scanner image) is proven to work before you merge it.
+name: self-test
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  android-ci:
+    uses: ./.github/workflows/android-ci.yml
+    permissions:
+      contents: read
